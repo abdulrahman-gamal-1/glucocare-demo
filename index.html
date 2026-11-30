@@ -130,7 +130,7 @@
     th, td { padding: 9px 10px; border-bottom: 1px solid var(--border); text-align: start; }
     th { color: var(--muted); font-weight: 700; font-size: 0.78rem; }
 
-    .chat-box { max-height: 300px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding: 10px; background: var(--bg); border-radius: 8px; border: 1px solid var(--border); margin-bottom: 10px; }
+    .chat-box { max-height: 330px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding: 10px; background: var(--bg); border-radius: 8px; border: 1px solid var(--border); margin-bottom: 10px; }
     .msg { max-width: 82%; padding: 9px 12px; border-radius: 10px; font-size: 0.88rem; white-space: pre-line; }
     .msg-user { align-self: flex-end; background: var(--primary); color: #fff; }
     .msg-bot { align-self: flex-start; background: var(--surface); border: 1px solid var(--border); }
@@ -191,8 +191,8 @@
   <div class="toast-wrap" id="toastWrap"></div>
 
   <script>
-    const STORAGE_KEY = "glucocare_demo_v2";
-    const SESSION_KEY = "glucocare_session_v2";
+    const STORAGE_KEY = "glucocare_demo_v4";
+    const SESSION_KEY = "glucocare_session_v4";
 
     const I18N = {
       ar: {
@@ -333,9 +333,9 @@
           { id: 1, time: new Date().toLocaleTimeString(), actor: "system", event: "DEMO_INITIALIZED", detail: "Loaded 10 simulated patients & CGM streams" }
         ],
         chatHistory: [
-          { sender: "bot", text: "أهلاً بك في مساعد GlucoCare للسكري! تقدر تسألني عن الأكل والكربوهيدرات، مواعيد أدويتك المسجلة، أسباب ارتفاع السكر المحتملة، أو تجرب محاكي القرار اليومي." }
+          { sender: "bot", text: "أهلاً بك يا فندم في مساعد GlucoCare! أنا هنا نرغي ونتكلم عن السكر والأكل المصري ومواعيد أدويتك ونشاطك اليومي. قولي إيه اللي عامل قلق معاك النهاردة أو تحب نبدأ منين؟" }
         ],
-        chatContext: { lastTopic: null, lastFood: null }
+        chatContext: { lastTopic: null, lastFood: null, carbRatio: 0.28, lastWalkMin: 0, lastCarbs: 0, turns: 0 }
       };
     }
 
@@ -343,6 +343,7 @@
       try {
         const raw = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
         if (!raw || !Array.isArray(raw.doctors)) return createInitialState();
+        if (!raw.chatContext) raw.chatContext = { lastTopic: null, lastFood: null, carbRatio: 0.28, lastWalkMin: 0, lastCarbs: 0, turns: 0 };
         return raw;
       } catch (e) {
         return createInitialState();
@@ -569,51 +570,141 @@
       if (chart) chart.innerHTML = renderGlucoseChartSVG(m.last96.slice(-24), sim.curve);
     }
 
+    function detectFoodMention(q) {
+      const foods = [
+        { key: "رز", labels: ["رز", "أرز", "محشي", "كشري", "rice"], estCarbs: 48, ratio: 0.28 },
+        { key: "مكرونة", labels: ["مكرونة", "مقرونة", "بشاميل", "pasta"], estCarbs: 50, ratio: 0.30 },
+        { key: "عيش", labels: ["عيش", "خبز", "بلدي", "فينو", "bread"], estCarbs: 32, ratio: 0.50 },
+        { key: "موز", labels: ["موز", "موزة", "banana"], estCarbs: 27, ratio: 0.23 },
+        { key: "فاكهة أو حلويات", labels: ["مانجا", "بطيخ", "عنب", "تمر", "بلح", "حلويات", "بسبوسة", "كنافة", "سكر", "sweet", "fruit"], estCarbs: 42, ratio: 0.35 },
+        { key: "فول أو بروتين", labels: ["فول", "بيض", "فراخ", "لحمة", "سمك", "جبنة", "زبادي", "chicken", "egg"], estCarbs: 15, ratio: 0.16 }
+      ];
+      const low = q.toLowerCase();
+      for (const f of foods) {
+        if (f.labels.some(l => low.includes(l))) return f;
+      }
+      return null;
+    }
+
     function askAssistant(rawText) {
       const q = String(rawText || "").trim();
       if (!q) return;
+
       state.chatHistory.push({ sender: "user", text: q });
       const pid = session?.patientId || "p1";
       const m = getMetrics(pid);
       const pMeals = state.meals.filter(x => x.patientId === pid);
       const pMeds = state.meds.filter(x => x.patientId === pid);
+      const pActs = state.activities.filter(x => x.patientId === pid);
+      const ctx = state.chatContext || { lastTopic: null, lastFood: null, carbRatio: 0.28, lastWalkMin: 0, lastCarbs: 0, turns: 0 };
+      ctx.turns = (ctx.turns || 0) + 1;
+
+      const lower = q.toLowerCase();
+      const foodObj = detectFoodMention(q);
+      const numMatch = q.match(/(\d+)/);
+      const numVal = numMatch ? Number(numMatch[1]) : null;
+
+      const isGreeting = /^(اهلا|أهلا|سلام|السلام|ازيك|عامل ايه|إيه الأخبار|صباح|مساء|هاي|hi|hello|hey)/i.test(q.trim());
+      const isThanksOrOk = /^(شكرا|متشكر|تمام|حلو|ماشي|فهمتك|الله ينور|تسلم|ok|okay|thanks|thank you)/i.test(q.trim());
+      const isPortionOrWalkFollowup = /(صغير|متوسط|كبير|نص|ربع|شوية|طبق|رغيف|معلقة|مشي|اتمشى|أتمشى|دقايق|دقائق|ساعة|walk|small|medium|large|\d+\s*(دقيقة|دقايق|دقيقه|min|جرام|جم|جرامات|g|كرب|carb))/i.test(q);
+      const isMedQuery = /(دواء|دوا|علاج|برشام|أنسولين|انسولين|جرعة|نسيت|ميعاد|مواعيد|med|dose|missed|insulin)/i.test(lower);
+      const isHighQuery = /(ارتفع|عالي|طالع|فوق|سبيك|spike|high|ليش|ليه|ايه السبب|إيه السبب)/i.test(lower);
+      const isLowQuery = /(واطي|نازل|هبوط|انخفاض|رعشة|عرق|دوخة|low|hypo|drop)/i.test(lower);
+      const isSummaryQuery = /(حالتي|ملخص|أخباري|اخباري|قراءاتي|tir|النطاق|تحليلي|status|summary)/i.test(lower);
 
       let reply = "";
-      const isDiabetesRelated = /(سكر|جلوكوز|رز|مكرونة|موز|أكل|اكل|دواء|علاج|جرعة|نسيت|ارتفاع|عالي|واطي|هبوط|مشي|رياضة|glucose|sugar|rice|carb|med|insulin|spike|low|high)/i.test(q);
 
-      if (!isDiabetesRelated && !state.chatContext.lastTopic) {
-        reply = state.lang === "ar"
-          ? "أنا مساعد GlucoCare المخصص لمتابعة مرض السكري. أقدر أساعدك في أي سؤال متعلق بالسكر أو التغذية أو المتابعة الصحية."
-          : "I am the GlucoCare diabetes assistant. I can help with glucose tracking, food and carbs, medication schedules, or pattern questions.";
-      } else if (/(رز|مكرونة|موز|أكل|اكل|rice|banana|carb|pasta)/i.test(q)) {
-        const foodName = /رز|rice/i.test(q) ? "الأرز" : /مكرونة|pasta/i.test(q) ? "المكرونة" : /موز|banana/i.test(q) ? "الموز" : "الوجبة";
-        state.chatContext = { lastTopic: "food", lastFood: foodName };
-        reply = state.lang === "ar"
-          ? `بخصوص ${foodName} وقراءتك الحالية (${m.cur} mg/dL): الكمية والنشاط بعدها يفرقوا كتير في الاستجابة. ممكن تقولي الكمية تقريباً قد إيه (مثلاً طبق صغير أو متوسط) عشان نقدرها في محاكي القرار؟ (لا نحدد جرعات دواء أو أنسولين).`
-          : `Regarding ${foodName} with your current reading (${m.cur} mg/dL): portion size and post-meal activity matter. Roughly how much are you having so we can preview it in the What-If simulator? (No insulin/dose advice provided.)`;
-      } else if (state.chatContext.lastTopic === "food" && /(طبق|صغير|متوسط|كبير|معلقة|small|medium|large|spoon)/i.test(q)) {
-        const carbsEst = /صغير|small/i.test(q) ? 25 : /كبير|large/i.test(q) ? 65 : 45;
-        const sim = simulateWhatIf(m.cur, carbsEst, 0, 0);
-        state.chatContext.lastTopic = null;
-        reply = state.lang === "ar"
-          ? `بناءً على تقدير تقريبي (${carbsEst} جم كربوهيدرات) وقراءتك الحالية (${m.cur} mg/dL)، التوقع التقريبي يوصل لحوالي ${sim.peak} mg/dL خلال 90 دقيقة. جرّب تزود 15–20 دقيقة مشي في محاكي القرار وشوف الفرق.`
-          : `For roughly ${carbsEst}g carbs from ${m.cur} mg/dL, estimated peak is around ${sim.peak} mg/dL in 90 min. Try adding a 15–20 min walk in the What-If simulator.`;
-      } else if (/(دواء|علاج|جرعة|نسيت|med|dose|missed)/i.test(q)) {
-        const medList = pMeds.map(x => `• ${x.name} (${x.dosage}) — ${x.schedule} — التالي: ${x.nextDose} [${x.takenToday ? "تم الأخذ" : "معلق"}]`).join("\n");
-        reply = state.lang === "ar"
-          ? `جدول الأدوية المسجل حسب وصفة الطبيب:\n${medList || "لا توجد مواعيد مسجلة حالياً."}\nتنبيه: لا تغيّر جرعة ولا تأخذ جرعة مضاعفة عند النسيان؛ راجع تعليمات الدواء أو طبيبك المعالج.`
-          : `Prescribed medication schedule:\n${medList || "No schedule recorded."}\nSafety note: Never adjust doses or double up after a missed dose; consult your clinician or pharmacist.`;
-      } else if (/(ارتفع|عالي|spike|high|ليش|ليه|سبب)/i.test(q)) {
-        const lastMeal = pMeals[0] ? `${pMeals[0].desc} (${pMeals[0].carbs}g carbs)` : "لا توجد وجبات مسجلة مؤخراً";
-        reply = state.lang === "ar"
-          ? `خلينا نراجع آخر قراءة عندك (${m.cur} mg/dL، الاتجاه ${m.trend}) وآخر وجبة مسجلة (${lastMeal}). الارتفاع أحياناً يرتبط بالكربوهيدرات أو قلة الحركة أو التوتر، لكن البيانات المتاحة وحدها لا تؤكد السبب. لو القراءة مرتفعة باستمرار أو مع أعراض، تواصل مع الدكتور المتابع لحالتك.`
-          : `Looking at your latest reading (${m.cur} mg/dL, trend ${m.trend}) and latest meal (${lastMeal}), rises may relate to carbs, reduced activity, or stress, though data alone cannot confirm certainty. Contact your doctor if persistently high or symptomatic.`;
+      if (isGreeting && q.length < 28) {
+        reply =
+          `أهلاً بيك يا فندم! قراءتك الحالية ${m.cur} mg/dL (${m.status.ar}، والاتجاه ${m.trend})، ومتوسط النطاق المستهدف بتاعك ${m.tir}%. ` +
+          `تحب نحكي في إيه دلوقتي؟ مثلاً وجبة ناوي تاكلها، أو مواعيد أدويتك، أو نراجع ليه السكر اتحرك النهاردة؟`;
+      } else if (isThanksOrOk && q.length < 26) {
+        reply =
+          `العفو يا فندم، ده واجبنا! لو حابب نجرب سيناريو في محاكي القرار أو تسأل عن أي أكل أو قراءة جديدة، أنا متابع معاك خطوة بخطوة.`;
+      } else if (ctx.lastTopic === "food" && isPortionOrWalkFollowup) {
+        let carbs = ctx.lastCarbs || 45;
+        let portionNote = "";
+        if (numVal && /(جرام|جم|جرامات|g)\b/i.test(q) && !/(دقيقة|دقايق|دقيقه|min)/i.test(q)) {
+          const gramsFood = Math.min(1000, Math.max(10, numVal));
+          carbs = Math.min(220, Math.max(5, Math.round(gramsFood * (ctx.carbRatio || 0.28))));
+          portionNote = `${gramsFood} جم ${ctx.lastFood || "أكل"} (~${carbs} جم كربوهيدرات تقديرية)`;
+        } else if (numVal && /(كرب|carb)/i.test(q)) {
+          carbs = Math.min(220, Math.max(5, numVal));
+          portionNote = `حوالي ${carbs} جم كربوهيدرات`;
+        } else if (/صغير|نص|ربع|شوية|small/i.test(q)) {
+          carbs = Math.max(15, Math.round((ctx.lastCarbs || 45) * 0.6));
+          portionNote = `كمية صغيرة (~${carbs} جم كربوهيدرات)`;
+        } else if (/كبير|زيادة|كتير|large/i.test(q)) {
+          carbs = Math.round((ctx.lastCarbs || 45) * 1.45);
+          portionNote = `كمية كبيرة (~${carbs} جم كربوهيدرات)`;
+        } else {
+          portionNote = `كمية متوسطة (~${carbs} جم كربوهيدرات)`;
+        }
+
+        let walk = ctx.lastWalkMin || 0;
+        if (numVal && /(دقيقة|دقايق|دقيقه|min|مشي|اتمشى|أتمشى)/i.test(q)) {
+          walk = Math.min(120, Math.max(5, numVal));
+        } else if (/مشي|اتمشى|أتمشى|walk/i.test(q) && !walk) {
+          walk = 20;
+        }
+
+        ctx.lastCarbs = carbs;
+        ctx.lastWalkMin = walk;
+        whatIfState = { carbs, cut: 0, walk };
+
+        const sim = simulateWhatIf(m.cur, carbs, walk, 0);
+        reply =
+          `تمام جداً! حسبتلك على ${portionNote} ومشي ${walk} دقيقة وقراءتك الحالية (${m.cur} mg/dL):\n` +
+          `• الذروة المتوقعة: حوالي ${sim.peak} mg/dL خلال 90 دقيقة.\n` +
+          `• بعد 120 دقيقة: التقدير حوالين ${sim.endVal} mg/dL.\n` +
+          `${walk >= 15 ? "المشي ده هيساعد يهدّي الطلعة شوية." : "لو زودت 15–20 دقيقة مشي هادي، المنحنى غالباً بيكون أهدى."} تحب نجرب نزود مشي ولا نراجع مواعيد أدويتك؟`;
+      } else if (foodObj) {
+        ctx.lastTopic = "food";
+        ctx.lastFood = foodObj.key;
+        ctx.carbRatio = foodObj.ratio || 0.28;
+        ctx.lastCarbs = foodObj.estCarbs;
+        const preview = simulateWhatIf(m.cur, foodObj.estCarbs, ctx.lastWalkMin || 0, 0);
+        reply =
+          `بص يا فندم، بخصوص ${foodObj.key} وقراءتك دلوقتي (${m.cur} mg/dL): تأثيره بيختلف حسب الكمية والنشاط اللي بعد الأكل، مش بس نوعه لوحده. ` +
+          `لو اعتبرنا كمية متوسطة (~${foodObj.estCarbs} جم كربوهيدرات)، التقدير التقريبي يوصّل الذروة لحوالي ${preview.peak} mg/dL خلال 90 دقيقة.\n` +
+          `قولي: هتاكل كام جرام أو كمية صغيرة ولا متوسطة ولا كبيرة، وهل هتمشي بعدها كام دقيقة؟ (طبعاً من غير أي تحديد لجرعات دواء أو أنسولين).`;
+      } else if (isMedQuery) {
+        ctx.lastTopic = "meds";
+        const medLines = pMeds.length
+          ? pMeds.map(x => `• ${x.name} (${x.dosage}) — ${x.schedule} — الميعاد التالي: ${x.nextDose} [${x.takenToday ? "اتاخد النهاردة" : "لسه متاخدش"}]`).join("\n")
+          : "• مفيش أدوية متسجلة في السجل حالياً.";
+        reply =
+          `إليك جدول الأدوية اللي متسجل في ملفك حسب خطة الطبيب:\n${medLines}\n` +
+          `ملحوظة أمان: لو نسيت ميعاد أو حسيت بلخبطة، متزودش جرعة من نفسك وماتاخدش جرعة مضاعفة؛ اسأل دكتورك أو الصيدلي.`;
+      } else if (isLowQuery) {
+        ctx.lastTopic = "low";
+        reply =
+          `قراءتك الحالية ${m.cur} mg/dL (${m.status.ar}) ونسبة الانخفاضات في السجل ${m.pctLow}%. ` +
+          `لو حاسس بأعراض هبوط زي رعشة أو عرق بارد أو دوخة، اتبع خطة الطوارئ المتفق عليها مع طبيبك وقِس تاني بعد 15 دقيقة. قولي: القراءة دي حصلت بعد مجهود ولا قبل أكل؟`;
+      } else if (isHighQuery) {
+        ctx.lastTopic = "high";
+        const lastMeal = pMeals[0] ? `${pMeals[0].desc} (${pMeals[0].carbs}g carbs)` : "مفيش وجبة متسجلة قريب";
+        reply =
+          `خلينا نبص على الصورة كاملة: قراءتك دلوقتي ${m.cur} mg/dL (${m.trend})، وآخر وجبة متسجلة عندك هي ${lastMeal}. ` +
+          `الارتفاع أحياناً بيكون بسبب كربوهيدرات الوجبة، أو قلة الحركة، أو ضغط وتوتر، بس البيانات لوحدها مش بتجزم بالسبب الأكيد. ` +
+          `حصل معاك أكل أو توتر أو نشاط مختلف النهاردة؟ ولو الارتفاع مستمر أو معاه أعراض، الأفضل تكلم دكتورك المتابع.`;
+      } else if (isSummaryQuery) {
+        ctx.lastTopic = "summary";
+        const lastAct = pActs[0] ? `${pActs[0].type} (${pActs[0].minutes} د)` : "مفيش نشاط متسجل اليوم";
+        reply =
+          `ملخص سريع لوضعك الحالي:\n` +
+          `• القراءة دلوقتي: ${m.cur} mg/dL (${m.status.ar} ${m.trend})\n` +
+          `• الوقت في النطاق المستهدف (TIR): ${m.tir}% (المتوسط ${m.avg} mg/dL)\n` +
+          `• آخر نشاط: ${lastAct}\n` +
+          `تحب نعمل محاكاة لوجبة جاية ولا تسأل عن حاجة معينة؟`;
       } else {
-        reply = state.lang === "ar"
-          ? `قراءتك الحالية ${m.cur} mg/dL (${m.status.ar}) ومتوسط النطاق المستهدف ${m.tir}%. تقدر تسألني عن وجبة معينة، أو مواعيد أدويتك، أو تفتح "محاكي القرار" لتجربة سيناريوهات الأكل والمشي.`
-          : `Current reading is ${m.cur} mg/dL (${m.status.key}) with ${m.tir}% Time in Range. Ask about food carbs, scheduled medications, or open the What-If simulator.`;
+        ctx.lastTopic = "general";
+        reply =
+          `فاهم قصدك يا فندم، وخلينا نربطها بقراءتك دلوقتي (${m.cur} mg/dL، ${m.status.ar}). ` +
+          `عشان أساعدك بشكل أدق في المحادثة: السؤال ده رايح أكتر ناحية أكل ووجبة، ولا مواعيد دواء، ولا تفسير قراءة/ارتفاع؟ احكيلي بالتفصيل وهكمل معاك.`;
       }
 
+      state.chatContext = ctx;
       state.chatHistory.push({ sender: "bot", text: reply });
       saveState();
       render();
@@ -867,20 +958,21 @@
       if (activeTab === "assistant") {
         return `
           <div class="section-head">
-            <div><h2 class="section-title">${state.lang === "ar" ? "مساعد GlucoCare للسكري (عربي / إنجليزي)" : "GlucoCare Diabetes Assistant"}</h2>
-            <p class="section-sub">${state.lang === "ar" ? "اسأل عن الأكل، مواعيد الأدوية، أو ارتفاع السكر المفاجئ مع سياق بياناتك." : "Ask about meals, scheduled medications, or glucose spikes with your context."}</p></div>
-            <button class="btn btn-sm" onclick="state.chatHistory=[state.chatHistory[0]]; saveState(); render();">${state.lang === "ar" ? "مسح المحادثة" : "Clear"}</button>
+            <div><h2 class="section-title">${state.lang === "ar" ? "مساعد GlucoCare المصري الذكي" : "GlucoCare Smart Assistant"}</h2>
+            <p class="section-sub">${state.lang === "ar" ? "دردشة تفاعلية تفهم سياق الكلام والأكل المصري ومواعيد الأدوية وتجرب سيناريوهات المشي والوجبات." : "Conversational assistant aware of your readings, meals, and schedules."}</p></div>
+            <button class="btn btn-sm" onclick="state.chatHistory=[state.chatHistory[0]]; state.chatContext={lastTopic:null,lastFood:null,carbRatio:0.28,lastWalkMin:0,lastCarbs:0,turns:0}; saveState(); render();">${state.lang === "ar" ? "محادثة جديدة" : "New Chat"}</button>
           </div>
           <div class="panel">
             <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:10px;">
-              <button class="btn btn-sm" onclick="askAssistant('هل ينفع آكل رز؟')">"هل ينفع آكل رز؟"</button>
-              <button class="btn btn-sm" onclick="askAssistant('آخد العلاج إمتى؟')">"آخد العلاج إمتى؟"</button>
-              <button class="btn btn-sm" onclick="askAssistant('السكر عندي ارتفع فجأة، إيه السبب؟')">"السكر ارتفع فجأة، إيه السبب؟"</button>
+              <button class="btn btn-sm" onclick="askAssistant('إزيك يا دكتور، هاكل طبق رز بالخلطة دلوقتي، يأثر إزاي؟')">"هاكل رز، يأثر إزاي؟"</button>
+              <button class="btn btn-sm" onclick="askAssistant('لو اتمشيت 20 دقيقة بعده الوضع يفرق؟')">"لو اتمشيت 20 دقيقة؟"</button>
+              <button class="btn btn-sm" onclick="askAssistant('مواعيد علاجي إيه النهاردة؟')">"مواعيد علاجي إيه؟"</button>
+              <button class="btn btn-sm" onclick="askAssistant('السكر عندي طالع شوية، تتوقع ليه؟')">"السكر طالع ليه؟"</button>
             </div>
             <div class="chat-box">${state.chatHistory.map(c => `<div class="msg ${c.sender === "user" ? "msg-user" : "msg-bot"}">${c.text}</div>`).join("")}</div>
             <form style="display:flex; gap:8px;" onsubmit="event.preventDefault(); const inp = document.getElementById('chatInput'); const val = inp.value; inp.value = ''; askAssistant(val);">
-              <input id="chatInput" placeholder="${state.lang === "ar" ? "اكتب سؤالك هنا بالعامية المصرية أو الإنجليزية..." : "Type your diabetes question..."}" />
-              <button class="btn" type="button" onclick="toast(state.lang==='ar'?'محاكاة إدخال صوتي: هل الموز بيرفع السكر؟':'Simulated voice input: Does banana raise glucose?'); askAssistant('هل الموز بيرفع السكر؟');">🎤</button>
+              <input id="chatInput" placeholder="${state.lang === "ar" ? "اتكلم معايا عادي بالمصري... مثلاً: هاكل مكرونة، أو مشيت نص ساعة" : "Chat naturally..."}" />
+              <button class="btn" type="button" onclick="toast(state.lang==='ar'?'محاكاة صوت: هاكل موزة بعد شوية':'Simulated voice: Eating a banana soon'); askAssistant('هاكل موزة بعد شوية');">🎤</button>
               <button class="btn btn-primary" type="submit">${state.lang === "ar" ? "إرسال" : "Send"}</button>
             </form>
             <div class="disclaimer">${I18N[state.lang].disclaimer}</div>
